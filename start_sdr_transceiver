@@ -1,0 +1,148 @@
+#!/bin/bash
+
+APP="sdr_transceiver"
+URL="http://localhost/bazaar"
+DIR="/opt/redpitaya/www/apps/$APP"
+BIN="$DIR/sdr-transceiver"
+BASE="/root/hamlab-sdr"
+LIB="$BASE/libfifo_copy.so"
+
+pid_for() {
+    pgrep -f "^$BIN $1$" | head -n1
+}
+
+port_up() {
+    ss -lntH "sport = :$1" | grep -q LISTEN
+}
+
+fixed() {
+    local pid="$1"
+    [ -n "$pid" ] &&
+        grep -Fq "$LIB" "/proc/$pid/maps" 2>/dev/null
+}
+
+ready() {
+    port_up 1001 &&
+    port_up 1002 &&
+    fixed "$(pid_for 1)" &&
+    fixed "$(pid_for 2)"
+}
+
+show() {
+    echo "=== SDR Transceiver - FIFO Fix ==="
+
+    for ch in 1 2; do
+        pid=$(pid_for "$ch")
+        port=$((1000 + ch))
+
+        if [ -z "$pid" ]; then
+            echo "Port $port: STOPPED"
+        elif fixed "$pid"; then
+            echo "Port $port: PID $pid | FIFO FIX ACTIVE"
+        else
+            echo "Port $port: PID $pid | ORIGINAL"
+        fi
+    done
+}
+
+case "${1:-show}" in
+    start)
+        if ready; then
+            echo "SDR läuft bereits mit FIFO Fix."
+            show
+            exit 0
+        fi
+
+        if port_up 1001 || port_up 1002; then
+            echo "Bitte zuerst stop ausführen."
+            exit 1
+        fi
+
+        if [ ! -r "$LIB" ]; then
+            echo "FEHLER: $LIB fehlt."
+            exit 1
+        fi
+
+        echo "Lade SDR-FPGA über Bazaar ..."
+
+        curl -fsS --max-time 20 "$URL?start=$APP" || exit 1
+        echo
+
+        for i in $(seq 1 10); do
+            p1=$(pid_for 1)
+            p2=$(pid_for 2)
+
+            if [ -n "$p1" ] && [ -n "$p2" ] &&
+                port_up 1001 && port_up 1002; then
+                break
+            fi
+            sleep 1
+        done
+
+        if [ -z "$p1" ] || [ -z "$p2" ] ||
+            ! port_up 1001 || ! port_up 1002; then
+            echo "FEHLER: Originalserver nicht verfügbar."
+            exit 1
+        fi
+
+        echo "Ersetze Originalprozesse ..."
+
+        kill "$p1" "$p2" || exit 1
+
+        for i in $(seq 1 10); do
+            if ! port_up 1001 && ! port_up 1002; then
+                break
+            fi
+            sleep 1
+        done
+
+        if port_up 1001 || port_up 1002; then
+            echo "FEHLER: TCP-Ports noch belegt."
+            exit 1
+        fi
+
+        echo "Starte Server mit FIFO Fix ..."
+
+        cd "$DIR" || exit 1
+
+        for ch in 1 2; do
+            nohup env LD_PRELOAD="$LIB" "$BIN" "$ch" \
+                </dev/null >"$BASE/sdr-$ch.log" 2>&1 &
+        done
+
+        for i in $(seq 1 10); do
+            if ready; then
+                show
+                exit 0
+            fi
+            sleep 1
+        done
+
+        echo "FEHLER: FIFO Fix Start fehlgeschlagen."
+        show
+        exit 1
+        ;;
+
+    show)
+        show
+        ;;
+
+    stop)
+        curl -fsS --max-time 20 "$URL?stop=$APP" || exit 1
+        echo
+        sleep 2
+
+        if port_up 1001 || port_up 1002; then
+            echo "FEHLER: TCP-Ports noch aktiv."
+            show
+            exit 1
+        fi
+
+        show
+        ;;
+
+    *)
+        echo "Usage: $0 {start|show|stop}"
+        exit 1
+        ;;
+esac
